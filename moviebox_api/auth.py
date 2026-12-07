@@ -49,5 +49,6 @@ class MovieBoxAuth:
             headers["X-Client-Token"] = generate_client_token()
             headers["X-Client-Status"] = "1"
         
-        headers["X-Client-Info"] = json.dumps(self.client_info, separators=(',', ':'))
+        clean_info = {k: v for k, v in self.client_info.items() if not k.startswith("_")}
+        headers["X-Client-Info"] = json.dumps(clean_info, separators=(',', ':'))
         return headers

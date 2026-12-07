@@ -953,19 +953,43 @@ def get_episodes(series_id: str, session_id: Optional[str] = Cookie(None)):
 
 @app.get("/stream/{subject_id}")
 def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Optional[str] = "720p", resource_id: Optional[str] = None, session_id: Optional[str] = Cookie(None)):
-    s = get_session(session_id)
-    # 0. Detect subject type to avoid se/ep for movies
-    try:
-        subject_detail = s["content"].get_movie_detail(subject_id).get("data") or {}
-        is_movie = (str(subject_detail.get("subjectType") or subject_detail.get("type")) == "1")
-    except: is_movie = False
+    from concurrent.futures import ThreadPoolExecutor
 
+    s = get_session(session_id)
+
+    def _safe_detail():
+        try:
+            return s["content"].get_movie_detail(subject_id).get("data") or {}
+        except Exception:
+            return {}
+
+    def _safe_play_info_v2():
+        try:
+            return s["stream"].get_play_info_v2(subject_id, season=season, episode=episode)
+        except Exception:
+            return {}
+
+    def _safe_resources_v2():
+        try:
+            return s["stream"].get_resources_v2(subject_id, season=season, episode=episode)
+        except Exception:
+            return {}
+
+    # Fetch subject-api/get, play-info/v2, and resource/v2 concurrently (matching MovieBox-Tui)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_detail = pool.submit(_safe_detail)
+        f_play = pool.submit(_safe_play_info_v2)
+        f_res2 = pool.submit(_safe_resources_v2)
+        subject_detail = f_detail.result()
+        res = f_play.result()
+        res2 = f_res2.result()
+
+    is_movie = (str(subject_detail.get("subjectType") or subject_detail.get("type")) == "1")
     logger.info(f"RESOLVING STREAM: ID={subject_id} Type={'Movie' if is_movie else 'Series'} Resource={resource_id}")
-    
+
     # If it's a movie, se and ep MUST be None for the official play-info API to respond correctly in some regions
     res_se = None if is_movie else season
     res_ep = None if is_movie else episode
-    
 
     # Helper: Detect fake/dummy upgrade notice clips (anti-piracy trap)
     def is_deprecation_notice_url(u: str) -> bool:
@@ -980,25 +1004,29 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
             or "b164fbfb4347792950bdfbfb563d39d9" in lower
         )
 
-    # 1. Primary: Try play-info/v2, then fallback to play-info
-    res = s["stream"].get_play_info_v2(subject_id, season=res_se, episode=res_ep)
+    # 1. Primary: Check play-info/v2 (re-query without se/ep if movie returned empty), then fallback to play-info
     data = res.get("data", {}) if isinstance(res, dict) else {}
     streams = data.get("streams") or data.get("streamList") or []
-    
+
+    if is_movie and not streams:
+        res = s["stream"].get_play_info_v2(subject_id, season=None, episode=None)
+        data = res.get("data", {}) if isinstance(res, dict) else {}
+        streams = data.get("streams") or data.get("streamList") or []
+
     if not streams:
         logger.info("play-info/v2 empty, falling back to legacy play-info...")
         res = s["stream"].get_play_info(subject_id, season=res_se, episode=res_ep, resource_id=resource_id)
         data = res.get("data", {}) if isinstance(res, dict) else {}
         streams = data.get("streamList") or data.get("streams") or []
-    
+
     logger.info(f"PLAY-INFO RESPONSE: code={res.get('code')}, found {len(streams)} streams")
 
     # 2. Episode Resource Mirrors via /resource/v2 with isVip=true spoofing
     try:
-        r2_se = 0 if is_movie else season
-        r2_ep = 0 if is_movie else episode
-        res2 = s["stream"].get_resources_v2(subject_id, season=r2_se, episode=r2_ep)
-        r2_items = res2.get("data", {}).get("list") or []
+        r2_items = (res2.get("data") or {}).get("list") or []
+        if is_movie and not r2_items:
+            res2 = s["stream"].get_resources_v2(subject_id, season=0, episode=0)
+            r2_items = (res2.get("data") or {}).get("list") or []
         for r_item in r2_items:
             r_link = r_item.get("resourceLink") or r_item.get("downloadUrl") or r_item.get("url")
             if r_link:
@@ -1017,34 +1045,45 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
 
     # 3. Detect anti-piracy trap clips and recover original media file via /resource-position/v2
     recovered_streams = []
+    placeholder_count = 0
     for _st in streams:
         st_url = _st.get("url", "")
         st_rid = str(_st.get("id") or "")
-        if is_deprecation_notice_url(st_url) and st_rid:
-            logger.info(f"Detected anti-piracy dummy video clip for resource {st_rid}. Engaging /resource-position/v2 failover...")
-            try:
-                rec_res = s["stream"].recover_resource_position_v2(subject_id, st_rid, st_url)
-                rec_list = rec_res.get("data", {}).get("list") or []
-                if rec_list:
-                    rec_item = rec_list[0]
-                    real_link = rec_item.get("resourceLink") or rec_item.get("url")
-                    if real_link and not is_deprecation_notice_url(real_link):
-                        logger.info(f"FAILOVER SUCCESS: Recovered real stream link: {real_link[:60]}...")
-                        recovered_streams.append({
-                            "url": real_link,
-                            "quality": f"{rec_item.get('resolution')}p" if rec_item.get('resolution') else _st.get("quality", "Auto"),
-                            "signCookie": rec_item.get("signCookie") or _st.get("signCookie") or "",
-                            "codec": rec_item.get("codecName") or _st.get("codec", ""),
-                            "id": str(rec_item.get("resourceId") or st_rid),
-                            "duration": rec_item.get("duration") or _st.get("duration", 0)
-                        })
-            except Exception as re_err:
-                logger.warning(f"Recovery via /resource-position/v2 failed: {re_err}")
-        elif not is_deprecation_notice_url(st_url):
+        if is_deprecation_notice_url(st_url):
+            placeholder_count += 1
+            if st_rid:
+                logger.info(f"Detected anti-piracy dummy video clip for resource {st_rid}. Engaging /resource-position/v2 failover...")
+                try:
+                    rec_res = s["stream"].recover_resource_position_v2(subject_id, st_rid, st_url)
+                    rec_list = (rec_res.get("data") or {}).get("list") or []
+                    for rec_item in rec_list:
+                        if str(rec_item.get("resourceId") or st_rid) != st_rid:
+                            continue
+                        if not is_movie:
+                            r_se = rec_item.get("se") or rec_item.get("season")
+                            r_ep = rec_item.get("ep") or rec_item.get("episode")
+                            if r_se is not None and r_ep is not None:
+                                if int(r_se) != int(season) or int(r_ep) != int(episode):
+                                    continue
+                        real_link = rec_item.get("resourceLink") or rec_item.get("url")
+                        if real_link and real_link.startswith(("http://", "https://")) and not is_deprecation_notice_url(real_link):
+                            logger.info(f"FAILOVER SUCCESS: Recovered real stream link: {real_link[:60]}...")
+                            recovered_streams.append({
+                                "url": real_link,
+                                "quality": f"{rec_item.get('resolution')}p" if rec_item.get('resolution') else _st.get("quality", "Auto"),
+                                "signCookie": rec_item.get("signCookie") or _st.get("signCookie") or "",
+                                "codec": rec_item.get("codecName") or _st.get("codec", ""),
+                                "id": str(rec_item.get("resourceId") or st_rid),
+                                "duration": rec_item.get("duration") or _st.get("duration", 0)
+                            })
+                            break
+                except Exception as re_err:
+                    logger.warning(f"Recovery via /resource-position/v2 failed: {re_err}")
+        else:
             recovered_streams.append(_st)
 
-    if recovered_streams:
-        streams = recovered_streams
+    # Always drop fake/placeholder clips even if recovery produced nothing
+    streams = recovered_streams
 
     # Fallback to resourceDetectors inside movie/show detail if no streams found
     if not streams:
@@ -1077,6 +1116,19 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
         except Exception as e:
             logger.error(f"Error extracting from resourceDetectors: {e}")
             
+    # Deduplicate streams by base URL (matching MovieBox-Tui)
+    deduped_streams = []
+    seen_base_urls = set()
+    for st in streams:
+        st_url = st.get("url") or ""
+        base_u = st_url.split("?", 1)[0]
+        if base_u and base_u in seen_base_urls:
+            continue
+        if base_u:
+            seen_base_urls.add(base_u)
+        deduped_streams.append(st)
+    streams = deduped_streams
+
     # signCookie can be in root, in data, or in the session cookies
     # FALLBACK: If all else fails, the signCookie is often just the user token
     global_cookie = res.get("signCookie") or data.get("signCookie") or s["client"].session.cookies.get("signCookie") or s["auth"].token
@@ -1092,14 +1144,43 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
     
     # Try current stream list first (Strict Codec Enforcement)
     # Browsers generally FAIL to play H.265 (HEVC) or complex HEV1 DASH manifests.
-    # We strictly prioritize H.264 (AVC) MP4 > HLS > (Anything else).
+    # We strictly prioritize H.264 (AVC) MP4 > HLS > (Anything else), while honoring requested resource_id & quality.
     
     def prioritize_h264(st):
         u = st.get("url", "").lower()
-        if "h265" in u or "x265" in u or "hev1" in u: return 10 # Very low priority
-        if ".mp4" in u: return 0  # Highest priority
-        if ".m3u8" in u: return 1 # Good priority
-        return 5 # DASH is risky but better than H265
+        st_quality = str(st.get("quality") or "").lower()
+        st_rid = str(st.get("id") or "")
+        rid_rank = 0 if (resource_id and st_rid == str(resource_id)) else 1
+        qual_rank = 0 if (official_quality and official_quality in st_quality) else 1
+        if "h265" in u or "x265" in u or "hev1" in u:
+            codec_rank = 10
+        elif ".mp4" in u:
+            codec_rank = 0
+        elif ".m3u8" in u:
+            codec_rank = 1
+        else:
+            codec_rank = 5
+        return (rid_rank, codec_rank, qual_rank)
+
+    def _probe_stream_url(target_url: str, cookie_val: str) -> bool:
+        hdrs_probe = {"User-Agent": "ExoPlayerLib/2.19.1"}
+        if cookie_val:
+            hdrs_probe["Cookie"] = cookie_val
+        lower_u = target_url.lower()
+        if ".mpd" in lower_u or ".m3u8" in lower_u:
+            hdrs_probe["Referer"] = "https://sportslive.wine"
+        try:
+            head_res = requests.head(target_url, headers=hdrs_probe, timeout=3, verify=False, allow_redirects=True)
+            if head_res.status_code in (200, 206, 302):
+                return True
+            if head_res.status_code == 405:
+                range_hdrs = {**hdrs_probe, "Range": "bytes=0-0"}
+                get_res = requests.get(target_url, headers=range_hdrs, timeout=3, verify=False, stream=True)
+                get_res.close()
+                return get_res.status_code in (200, 206)
+        except Exception:
+            pass
+        return False
     
     prioritized_streams = sorted(streams, key=prioritize_h264)
 
@@ -1110,13 +1191,10 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
         if any(bad in url.lower() for bad in ["h265", "x265", "hev1"]):
             continue
         cookie = st.get("signCookie") or global_cookie or ""
-        try:
-            head_res = requests.head(url, headers={"User-Agent": "ExoPlayerLib/2.18.7", "Cookie": cookie}, timeout=3, verify=False)
-            if head_res.status_code in [200, 206, 302]:
-                working_stream = st
-                working_cookie = cookie
-                break
-        except: continue
+        if _probe_stream_url(url, cookie):
+            working_stream = st
+            working_cookie = cookie
+            break
 
     # Pass 2: Fallback to playable HEVC stream if no non-HEVC stream is available
     if not working_stream:
@@ -1124,14 +1202,11 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
             url = st.get("url")
             if not url: continue
             cookie = st.get("signCookie") or global_cookie or ""
-            try:
-                head_res = requests.head(url, headers={"User-Agent": "ExoPlayerLib/2.18.7", "Cookie": cookie}, timeout=3, verify=False)
-                if head_res.status_code in [200, 206, 302]:
-                    logger.info(f"Using fallback H265/HEVC stream: {url}")
-                    working_stream = st
-                    working_cookie = cookie
-                    break
-            except: continue
+            if _probe_stream_url(url, cookie):
+                logger.info(f"Using fallback H265/HEVC stream: {url}")
+                working_stream = st
+                working_cookie = cookie
+                break
     subtitles_source = data.get("subTitleList", [])
     
     # PROIRITY: Resource Mirrors (UGC/Dubs like eyosi_as_iam)
@@ -1190,6 +1265,10 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
                     p_data = p_info.get('data') or {}
                     p_streams = p_data.get('streamList') or p_data.get('streams') or []
 
+                p_streams = [
+                    ps for ps in p_streams
+                    if ps.get("url") and not is_deprecation_notice_url(ps.get("url", ""))
+                ]
                 logger.info(f"Probe {r_id} Result: {len(p_streams)} streams recovered")
                 if p_streams:
                     working_stream = p_streams[0]
@@ -1287,17 +1366,14 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
                 
                 for cand in srcs:
                     url = cand.get('url')
-                    if not url: continue
+                    if not url or is_deprecation_notice_url(url): continue
                     cookie = cand.get('signCookie') or fb_res.get('signCookie') or fb_data.get('signCookie') or s["client"].session.cookies.get("signCookie") or global_cookie or ""
-                    try:
-                        v_res = requests.head(url, headers={"User-Agent": "ExoPlayerLib/2.18.7", "Cookie": cookie}, timeout=3, verify=False)
-                        if v_res.status_code in [200, 206]:
-                            working_stream = cand
-                            working_cookie = cookie
-                            subtitles_source = fb_data.get("subTitleList", []) or subtitles_source
-                            logger.info(f"CLUSTER SUCCESS: Recovered stream via {cluster_url} Cluster")
-                            break
-                    except: continue
+                    if _probe_stream_url(url, cookie):
+                        working_stream = cand
+                        working_cookie = cookie
+                        subtitles_source = fb_data.get("subTitleList", []) or subtitles_source
+                        logger.info(f"CLUSTER SUCCESS: Recovered stream via {cluster_url} Cluster")
+                        break
                 if working_stream: break
             except Exception as e:
                 logger.warning(f"Cluster {cluster_url} failed: {e}")
@@ -1309,14 +1385,19 @@ def get_stream(subject_id: str, season: int = 1, episode: int = 1, quality: Opti
         working_cookie = working_stream.get("signCookie") or global_cookie or ""
 
     if not working_stream:
+        if placeholder_count > 0:
+            logger.error(f"RESOLUTION FAILURE: Only placeholder/fake clips ({placeholder_count}) returned for subject {subject_id}")
+            raise HTTPException(status_code=503, detail="MovieBox is serving a placeholder clip instead of this title.")
         logger.error(f"RESOLUTION FAILURE: No usable streams found for subject {subject_id}")
         raise HTTPException(status_code=404, detail="No streams found.")
 
     # CALCULATE METADATA DURATION FOR FRONTEND OVERRIDE
     total_duration = 0
     source_method = "metadata"
+    runtime_str = "0"
     try:
-        subject_detail = s["content"].get_movie_detail(subject_id).get("data") or {}
+        if not subject_detail:
+            subject_detail = s["content"].get_movie_detail(subject_id).get("data") or {}
         runtime_str = subject_detail.get("runtime") or subject_detail.get("duration") or subject_detail.get("totalDuration") or "0"
         
         # Deep probe for episode-specific runtime if possible (Strict String Comparison)
@@ -1493,6 +1574,22 @@ async def proxy_download(
     
     if not streams: 
         raise HTTPException(status_code=404, detail="No downloadable mirrors found")
+
+    # Filter out fake/placeholder deprecation notice clips
+    def _is_fake_dl(u: str) -> bool:
+        lu = (u or "").lower()
+        return (
+            "notice.mp4" in lu
+            or ("macdn.aoneroom.com" in lu and "/other/" in lu)
+            or "1c7de0bd3393702d9191801f15f88f8d" in lu
+            or "9a0461bc39da389663bf3dbb17091d3f" in lu
+            or "80da52722ee7de7a4303290af6783424" in lu
+            or "b164fbfb4347792950bdfbfb563d39d9" in lu
+        )
+
+    streams = [st for st in streams if st.get("url") and not _is_fake_dl(st.get("url", ""))]
+    if not streams:
+        raise HTTPException(status_code=503, detail="MovieBox is serving a placeholder clip instead of this title.")
     
     match = None
     for st in streams:
@@ -1515,8 +1612,12 @@ async def proxy_download(
         if range_header: req_hdrs["Range"] = range_header
             
         client = httpx.AsyncClient(verify=False)
-        req = client.build_request("GET", url, headers=req_hdrs)
-        r = await client.send(req, stream=True)
+        try:
+            req = client.build_request("GET", url, headers=req_hdrs)
+            r = await client.send(req, stream=True)
+        except Exception:
+            await client.aclose()
+            raise
         
         filename = f"{clean_title}_S{season}_E{episode}.mp4"
         headers = {
@@ -1528,13 +1629,17 @@ async def proxy_download(
         }
         
         async def stream_generator():
-            async for chunk in r.aiter_bytes(chunk_size=1024 * 1024): yield chunk
+            try:
+                async for chunk in r.aiter_bytes(chunk_size=1024 * 1024):
+                    yield chunk
+            finally:
+                await r.aclose()
+                await client.aclose()
 
         return StreamingResponse(
             stream_generator(),
             status_code=r.status_code,
             headers={k: v for k, v in headers.items() if v},
-            background=httpx.AsyncClient().aclose
         )
         
     # CASE 2: DASH (.mpd) or HLS (.m3u8) needs FFMPEG demuxing
@@ -1931,67 +2036,6 @@ async def subtitle_proxy(u: str):
     async with httpx.AsyncClient(verify=False) as client:
         res = await client.get(u, headers={"User-Agent": "ExoPlayerLib/2.18.7"}, follow_redirects=True)
         return Response(content=res.content, media_type="text/vtt", headers={"Access-Control-Allow-Origin": "*"})
-
-@app.post("/launch-player")
-def launch_player(
-    player: str = Query(...),
-    url: str = Query(...),
-    cookie: Optional[str] = Query(None),
-    subject_id: Optional[str] = Query(None),
-    season: Optional[int] = Query(None),
-    episode: Optional[int] = Query(None),
-    title: Optional[str] = Query(None),
-    cover: Optional[str] = Query(None),
-    start_time: Optional[int] = Query(0),
-    subtitle_url: Optional[str] = Query(None),
-    duration: Optional[int] = Query(0)
-):
-    logger.info(f"Launching external player: {player} for url: {url[:100]}... (start_time: {start_time})")
-    cmd = []
-    if player.lower() == "mpv":
-        cmd = ["mpv", url]
-        if title:
-            display_title = title
-            if season and episode:
-                display_title += f" S{season}E{episode}"
-            cmd.append(f"--title={display_title}")
-        if start_time and start_time > 0:
-            cmd.append(f"--start={start_time}")
-        if subtitle_url:
-            cmd.append(f"--sub-file={subtitle_url}")
-        cmd.append("--user-agent=ExoPlayerLib/2.18.7")
-        if cookie:
-            cmd.append(f"--http-header-fields=Cookie: {cookie}")
-    elif player.lower() == "vlc":
-        cmd = ["vlc", url]
-        if title:
-            display_title = title
-            if season and episode:
-                display_title += f" S{season}E{episode}"
-            cmd.extend(["--meta-title", display_title])
-        if start_time and start_time > 0:
-            cmd.extend(["--start-time", str(start_time)])
-        if subtitle_url:
-            cmd.extend(["--sub-file", subtitle_url])
-        cmd.extend(["--http-user-agent", "ExoPlayerLib/2.18.7"])
-    else:
-        raise HTTPException(status_code=400, detail=f"Unsupported player: {player}")
-        
-    try:
-        creation_flags = 0
-        if os.name == 'nt':
-            creation_flags = 0x00000008 | 0x00000200
-        logger.info(f"Executing: {' '.join(cmd)}")
-        subprocess.Popen(cmd, creationflags=creation_flags, close_fds=True)
-        return {"status": "success", "message": f"Launched {player}"}
-    except Exception as e:
-        logger.error(f"Failed to launch player: {e}")
-        try:
-            subprocess.Popen(cmd, shell=True)
-            return {"status": "success", "message": f"Launched {player} (fallback shell)"}
-        except Exception as e2:
-            logger.error(f"Fallback launch failed: {e2}")
-            raise HTTPException(status_code=500, detail=f"Could not launch {player}: {str(e2)}")
 
 if __name__ == "__main__":
     # DISABLE RELOAD: Prevents Windows-specific crash loops during active streaming/editing
