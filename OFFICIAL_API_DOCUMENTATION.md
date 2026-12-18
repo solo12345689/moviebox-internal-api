@@ -1234,3 +1234,22 @@ Each mode switches **`HomeTabId`** values (works without login via `"visitor"`):
 ### 6. Player Buffering & Caching (`ORPlayerPreloadManager`, `CustomGlideModule`, `bo/d.java`)
 *   **Player (`AliPlayer` primary / `EXO` fallback):** `mStartBufferDuration = 500 ms`, `mHighBufferDuration = 3000 ms`, `mMaxBufferDuration = 50000 ms`, `mNetworkTimeout = 30000 ms`, `mNetworkRetryCount = 2`, `mEnableLocalCache = true` (`<externalCacheDir>/video_cache` via `AliPlayerGlobalSettings.enableLocalCache` + `MediaLoader` preloading).
 *   **Images (`CustomGlideModule`):** Glide + OkHttp + Cronet (HTTP/3 QUIC + Brotli, QUIC hint `pacdn.aoneroom.com`), switching to `DecodeFormat.PREFER_RGB_565` on `< 4 GB` RAM devices.
+
+### 7. MovieBox TV Edition v1.2.3.1113 (`50040022`) — Verified Working TV Host
+Discovered in `com.community.mbox.tv-release-1.2.3.1113-of-50040022.apk`:
+*   **Working TV BFF Host:** `https://tv.aoneroom.com`
+*   **Client Identity:** `package_name = "com.community.mbox.tv"`, `version_name = "1.2.3.1113"`, `version_code = 50040022`
+*   **Verified TV Endpoints on `tv.aoneroom.com`:**
+    *   `POST /wefeed-tv-bff/user/visitor-login?host=tv.aoneroom.com` -> `200 OK` (`{"code":0,"data":{"token":"...","uid":"...","regionBlock":false}}`)
+    *   `GET /wefeed-tv-bff/subject/play-info/v2?subjectId={id}&se={se}&ep={ep}&vipLevel=1&host=tv.aoneroom.com` -> `200 OK` returning `data.resources[]` (`url`, `resolution`, `codec`, `duration`, `resourceId`, `linkType`) in addition to `data.streams[]`.
+    *   *(Note: `/wefeed-tv-bff/*` returns `404` on mobile hosts `apig.inmoviebox.com` and `api6.aoneroom.com` — it must be called on `tv.aoneroom.com`.)*
+
+### 8. Complete List of Observed API, Infra & CDN Domains
+| Category | Domains |
+| :--- | :--- |
+| **Mobile BFF (Primary / Active)** | `apig.inmoviebox.com`, `api.inmoviebox.com`, `apii.inmoviebox.com`, `api.filmdoos.com` |
+| **TV BFF (Primary / Active)** | `tv.aoneroom.com` |
+| **Aoneroom API Pool / Fallbacks** | `api3.aoneroom.com`, `api4.aoneroom.com`, `api4sg.aoneroom.com`, `api5.aoneroom.com`, `api6.aoneroom.com`, `api6sg.aoneroom.com`, `api7.aoneroom.com`, `api8.aoneroom.com`, `i-api.aoneroom.com`, `api.aoneroom.com` |
+| **GSLB / Infra / Auth** | `gslb.shalltry.com`, `app-manage-api.shalltry.com`, `ire-oneid.shalltry.com`, `dsc.shalltry.com`, `dsu.shalltry.com`, `dsu-a.shalltry.com` |
+| **Dev / Test Hosts** | `test-mse-api.aoneroom.com`, `i-api-test.aoneroom.com`, `test-gslb.shalltry.com`, `test-api-accel.shalltry.com`, `dsc-test.shalltry.com`, `dsu-test.shalltry.com`, `oneid-dev-sg.shalltry.com`, `test-acdn.aoneroom.com` |
+| **Media / Image / Web CDNs** | `pacdn.aoneroom.com`, `pbcdn.aoneroom.com`, `macdn.aoneroom.com`, `h5-static.aoneroom.com`, `h5-aoneroom.com`, `v.aoneroom.com`, `bcdnt.hakunaymatata.com`, `vgorigin.hakunaymatata.com`, `vacdn.hakunaymatata.com` |
