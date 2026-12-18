@@ -1196,3 +1196,41 @@ Extracted from core player state machine in `vj/e.java`:
     *   `this.isVipSubscriber` defaults to `false`.
     *   Non-VIP streams are restricted to 720p max (`vipResolution = 720`).
     *   When `isVipSubscriber == true` (or passed `isVip=true` / `vipLevel="1"`), the player unlocks 1080p+ streams and skips ads (`isVipSkipAd = true`).
+
+
+---
+
+## What's New in Version 4.0.03 / 4.0.04 (Verified Dec 2026)
+Discovered via decompilation of `MovieBox_4.0.04.apk` (`com.community.oneroom`) and live HAR/API verification:
+
+### 1. Updated Client Identity & Dynamic Host Resolution
+*   **Client Version:** `version_name = "4.0.03.0930.03"`, `version_code = 50020132`, and a **valid UUID `gaid`** are required for reliable playback/stream resolution.
+*   **Dynamic API Domain (`CacheIpPool.java` & `StartupManager.java`):**
+    *   Hardcoded fallback host: `api6.aoneroom.com` (`test-mse-api.aoneroom.com` in test builds).
+    *   On startup, `StartupManager` fetches **Firebase Remote Config** (`project_id = movie-box-1ef3b`, `app_id = 1:123198002763:android:d023632395e20bd28f5fce`) and reads the `"endpoints"` JSON array (`[{"host": "...", "ip": "...", "scheme": "https"}]`) into `key_ip_list`, selecting `arrayList[0]` (e.g. `apig.inmoviebox.com`).
+
+### 2. Region & Location Detection
+*   **Edge IP Enforcement:** `apig.inmoviebox.com` determines the user's region from the **actual TCP connection IP** at the edge — spoofed `X-Forwarded-For`, `CF-Connecting-IP`, `True-Client-IP`, and `X-Client-Info.region` headers are ignored for regional home feeds (`tab-operating`).
+*   **Client-Side Country Signals (`ih/b.java` & `NationalInformationManager.java`):** No GPS is used; the app reads `TelephonyManager.getSimCountryIso()` -> `getNetworkCountryIso()`, `getSimOperator()` (MCC mapped via local `local_mcc` Room DB), and `Locale.getDefault().getCountry()`.
+
+### 3. Family, Kids & Normal Modes (`HomeTabId.java`, `ak/g.java`, `ak/o.java`)
+Each mode switches **`HomeTabId`** values (works without login via `"visitor"`):
+*   **Normal Mode (`X-Content-Mode: "0"`):** `Trending (1)`, `Movie (2)`, `Education (3)`, `Music (4)`, `TVShow (5)`, `ShortTV (7)`, `Animation (8)`, `Midnight (9)`, `TVChannel (42)`.
+*   **Family / Safe Mode (`X-Content-Mode: "1"`):** `UGC_Trending (1000)`, `UGC_Movie (1001)`, `UGC_Education (1002)`, `UGC_Music (1003)`, `UGC_TVShow (1004)`, `UGC_ShortTV (1005)`, `UGC_TVChannel (1033)`.
+*   **Kids Mode (`KidsAccountManager`):** Forces `X-Content-Mode: "1"`, switches to `UGC_Kids_Education (1012)`, `UGC_Kids_Movie (1023)`, `UGC_Kids_Animation (1024)`, locks tab swiping, isolates search history (`kv_kids_search_work` / `kv_kids_search_group`), and checks eligibility via `POST /wefeed-mobile-bff/profile/consume-judge`.
+*   *Note:* For guest sessions, `X-Content-Mode: "1"` alone does not filter `/subject-api/search` results; client-side filtering or Kids/UGC tab IDs are required.
+
+### 4. Captions Endpoint Validation (`/wefeed-mobile-bff/subject-api/get-ext-captions`)
+*   `subject-api/get` can return negative `resourceId` values inside `resourceDetectors` (e.g. `"-7808797737662901879"`).
+*   `/wefeed-mobile-bff/subject-api/get-ext-captions` rejects negative or mismatched `resourceId`s with HTTP `400` (`{"code":400,"reason":"PARAMS_ERROR","message":"invalid resource id"}`). Clients must only query positive numeric `resourceId`s belonging to the target `subjectId`.
+
+### 5. Push & Local Notification Architecture (`com.transsion.mpush`)
+*   **Polling & Triggers:** `PushWorker` (`WorkManager`) runs every **15–30 minutes** (plus screen-on and unlock receivers) and calls:
+    *   `GET /wefeed-mobile-bff/message/push/local/list` (returns `messageId`, `title`, `desc`, `imageList`, `deeplink` with `id=<subjectId>`)
+    *   `GET /wefeed-mobile-bff/message/notify-bar/v2?page=1&perPage=30` (returns `subjectId`, `title`, `image`, `deeplink`)
+*   **Frequency & Quiet Hours (`LocalFrequencyController`):** Active **08:00–22:00** only, default `pushGap` = **2 hours**, deduplicated by `messageId`.
+*   **FCM Topics (`FCMPushHelper`):** `topic_appid_<id>`, `topic_zone_<tz>`, `topic_country_<cc>`, `topic_language_<lang>`.
+
+### 6. Player Buffering & Caching (`ORPlayerPreloadManager`, `CustomGlideModule`, `bo/d.java`)
+*   **Player (`AliPlayer` primary / `EXO` fallback):** `mStartBufferDuration = 500 ms`, `mHighBufferDuration = 3000 ms`, `mMaxBufferDuration = 50000 ms`, `mNetworkTimeout = 30000 ms`, `mNetworkRetryCount = 2`, `mEnableLocalCache = true` (`<externalCacheDir>/video_cache` via `AliPlayerGlobalSettings.enableLocalCache` + `MediaLoader` preloading).
+*   **Images (`CustomGlideModule`):** Glide + OkHttp + Cronet (HTTP/3 QUIC + Brotli, QUIC hint `pacdn.aoneroom.com`), switching to `DecodeFormat.PREFER_RGB_565` on `< 4 GB` RAM devices.

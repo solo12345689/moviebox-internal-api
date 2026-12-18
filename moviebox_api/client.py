@@ -62,7 +62,7 @@ class MovieBoxClient:
         headers = {
             "User-Agent": ua,
             "Accept": "application/json",
-            "X-M-Version": str(client_info.get("version_name", "4.0.01.0813.03")),
+            "X-M-Version": str(client_info.get("version_name", "4.0.03.0930.03")),
             "Referer": f"{base_url or self.BASE_URL}/",
             "X-Sign-Version": "2.0",
             "X-Client-Token": generate_client_token(),

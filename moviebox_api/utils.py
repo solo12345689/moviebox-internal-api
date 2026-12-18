@@ -133,7 +133,7 @@ def get_default_client_info() -> dict:
         ("M2012K11AG", "Redmi"),
         ("M2007J20CG", "Redmi"),
     ]
-    version_codes = [50020117, 50020118, 50020119, 50020120, 50020121]
+    version_codes = [50020132]
     network_types = ["NETWORK_WIFI", "NETWORK_MOBILE"]
     timezones = [
         "Asia/Kolkata",
@@ -157,7 +157,7 @@ def get_default_client_info() -> dict:
 
     return {
         "package_name": "com.community.oneroom",
-        "version_name": "4.0.01.0813.03",
+        "version_name": "4.0.03.0930.03",
         "version_code": version_code,
         "os": "android",
         "os_version": os_ver,
@@ -179,7 +179,7 @@ def get_default_client_info() -> dict:
 
 def get_user_agent_from_client_info(client_info: dict) -> str:
     """Builds the Cronet User-Agent string matching MovieBox-Tui."""
-    version_code = client_info.get("version_code", 50020121)
+    version_code = client_info.get("version_code", 50020132)
     os_ver = client_info.get("os_version", "13")
     model = client_info.get("model", "23078RKD5C")
     build_id = client_info.get("_build_id", "TQ2A.230405.003")
